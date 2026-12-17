@@ -26,3 +26,6 @@ build/
 **/AGENTS.md
 **/CLAUDE.md
 Findings.md
+
+# Agent-skill lockfiles (the skills themselves live in ignored .agents/)
+skills-lock.json

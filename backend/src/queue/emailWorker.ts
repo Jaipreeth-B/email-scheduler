@@ -1,193 +1,209 @@
 import { Worker, Job, DelayedError } from 'bullmq';
-import { config } from '../config';
-import { EmailJobData } from './emailQueue';
-import nodemailer from 'nodemailer';
-import prisma from '../prismaClient';
 import Redis from 'ioredis';
+import { config } from '../config';
+import prisma, { disconnectDatabase } from '../prismaClient';
+import { getTransporter, previewUrl } from '../mailer';
+import { emailQueue, type EmailJobData } from './emailQueue';
+import { nextAttemptAt, tryAcquireSendSlot } from './rateLimiter';
+import { reconcileQueue } from './reconcile';
 
-// Shared Redis connection for rate limiting
-const redis = new Redis({
-  host: config.redis.host,
-  port: config.redis.port,
-});
+// Separate Redis connection for the rate limiter. BullMQ manages its own.
+const redis = new Redis({ ...config.redis, maxRetriesPerRequest: null });
 
-// Helper to get rate limit key (scoped by sender + UTC hour)
-function getRateLimitKey(senderEmail: string) {
-  const now = new Date();
-  const dateStr = `${now.getUTCFullYear()}-${now.getUTCMonth() + 1}-${now.getUTCDate()}-${now.getUTCHours()}`;
-  return `rate_limit:${senderEmail}:${dateStr}`;
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
-// Lua script for atomic rate limiting
-// KEYS[1] = rate limit key
-// ARGV[1] = hourly limit
-// ARGV[2] = ttl in seconds
-const rateLimitLua = `
-local key = KEYS[1]
-local limit = tonumber(ARGV[1])
-local ttl = tonumber(ARGV[2])
-local current = tonumber(redis.call('GET', key) or '0')
+/**
+ * Read the row id from a job. Returns null for malformed data, e.g. jobs left
+ * in Redis by an older version of this app ({ jobId, recipient, ... }).
+ * NEVER pass an undefined id to Prisma: `where: { id: undefined }` means
+ * "no filter" and would match every row.
+ */
+function rowIdOf(job: Job<EmailJobData> | undefined): string | null {
+  const data = job?.data as Partial<EmailJobData> & { jobId?: unknown } | undefined;
+  const id = data?.emailJobId ?? data?.jobId;
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
 
-if current < limit then
-  redis.call('INCR', key)
-  if current == 0 then
-    redis.call('EXPIRE', key, ttl)
-  end
-  return 1
-end
-return 0
-`;
+async function processEmail(job: Job<EmailJobData>): Promise<void> {
+  const emailJobId = rowIdOf(job);
+  if (!emailJobId) {
+    console.warn(`[worker] Job ${job.id} has no email row id in its data. Skipping.`);
+    return;
+  }
 
-// Create an Ethereal transporter dynamically
-async function createTransporter() {
-  const testAccount = await nodemailer.createTestAccount();
-  return nodemailer.createTransport({
-    host: 'smtp.ethereal.email',
-    port: 587,
-    auth: {
-      user: testAccount.user,
-      pass: testAccount.pass,
+  // Postgres is the source of truth. Load the row and its campaign.
+  const row = await prisma.emailJob.findUnique({
+    where: { id: emailJobId },
+    include: {
+      campaign: {
+        select: { subject: true, body: true, senderEmail: true, hourlyLimit: true, delaySeconds: true },
+      },
     },
   });
-}
 
-// Cache transporter so we don't create a new account for every single email
-let cachedTransporter: nodemailer.Transporter | null = null;
-
-async function getTransporter() {
-  if (!cachedTransporter) {
-    cachedTransporter = await createTransporter();
+  if (!row) {
+    console.warn(`[worker] EmailJob ${emailJobId} no longer exists (campaign deleted?). Skipping.`);
+    return;
   }
-  return cachedTransporter;
-}
 
-export const emailWorker = new Worker(
-  'email-queue',
-  async (job: Job<EmailJobData>) => {
-    const data = job.data;
-    const rateLimitKey = getRateLimitKey(data.senderEmail);
-
-    // IDEMPOTENCY: Check DB status before doing anything
-    const existingJob = await prisma.emailJob.findUnique({
-      where: { id: data.jobId }
-    });
-
-    if (!existingJob) {
-      console.warn(`Job ${data.jobId} not found in database. Skipping.`);
-      return;
-    }
-
-    if (existingJob.status === 'SENT') {
-      console.log(`Job ${data.jobId} was already sent. Skipping.`);
-      return;
-    }
-
-    // Atomic rate limiting check
-    // 3600 + 60 seconds (1 hour + 1 minute) TTL
-    const allowed = await redis.eval(rateLimitLua, 1, rateLimitKey, data.hourlyLimit, 3660);
-
-    if (allowed === 0) {
-      // Delay until the start of the next UTC hour
-      const now = new Date();
-      const nextHour = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours() + 1, 0, 0, 0));
-      const delayMs = nextHour.getTime() - now.getTime();
-
-      console.log(`[Rate Limit] Sender ${data.senderEmail} reached limit. Delaying job ${job.id} by ${delayMs}ms.`);
-
-      // Rescheduling using moveToDelayed preserves the job instead of dropping it.
-      // Note: By pushing all rate-limited jobs to the exact start of the next hour,
-      // they might bunch up and lose their relative delay spacing. 
-      // BullMQ will execute them based on its concurrency limits.
-      await job.moveToDelayed(Date.now() + delayMs, job.token!);
-      throw new DelayedError(); // Tell BullMQ to halt processing for this job since it was delayed
-    }
-
-    // Transition to SENDING state before SMTP action
-    // Note: This reduces the race window, but if the process crashes immediately 
-    // after SMTP accepts it but before we update to SENT, the email may be sent twice upon recovery.
-    // Exactly-once delivery cannot be strictly guaranteed with an external SMTP service and local DB.
-    await prisma.emailJob.update({
-      where: { id: data.jobId },
-      data: { status: 'SENDING' }
-    });
-
-    try {
-      const transporter = await getTransporter();
-      console.log(`Sending email to ${data.recipient}...`);
-
-      const info = await transporter.sendMail({
-        from: data.senderEmail,
-        to: data.recipient,
-        subject: data.subject,
-        text: data.body,
-      });
-
-      // Log the Ethereal preview URL so you can actually see the email
-      const previewUrl = nodemailer.getTestMessageUrl(info);
-      console.log(`Email sent to ${data.recipient}: ${info.messageId}`);
-      if (previewUrl) {
-        console.log(`Preview URL: ${previewUrl}`);
-      }
-
-      // Update DB to mark as sent
-      await prisma.emailJob.update({
-        where: { id: data.jobId },
-        data: {
-          status: 'SENT',
-          sentAt: new Date(),
-        },
-      });
-
-    } catch (error: any) {
-      console.error(`Failed to send email to ${data.recipient}:`, error);
-
-      await prisma.emailJob.update({
-        where: { id: data.jobId },
-        data: {
-          status: 'FAILED',
-          failedReason: error.message || 'Unknown error',
-        },
-      });
-
-      // Rethrow to let BullMQ handle retries if configured
-      throw error;
-    }
-  },
-  {
-    connection: {
-      host: config.redis.host,
-      port: config.redis.port,
-    },
-    concurrency: config.workerConcurrency,
+  // IDEMPOTENCY: never re-send something already finished.
+  if (row.status === 'SENT' || row.status === 'FAILED') {
+    console.log(`[worker] EmailJob ${emailJobId} is already ${row.status}. Skipping.`);
+    return;
   }
-);
 
-emailWorker.on('completed', (job) => {
-  console.log(`Job ${job.id} has completed!`);
-});
+  const { campaign } = row;
 
-emailWorker.on('failed', (job, err) => {
-  console.log(`Job ${job?.id} has failed with ${err.message}`);
-});
+  // RATE LIMIT: atomic per-sender hourly counter in Redis.
+  const allowed = await tryAcquireSendSlot(redis, campaign.senderEmail, campaign.hourlyLimit);
+  if (!allowed) {
+    const retryAt = nextAttemptAt(new Date(), row.scheduledAt, campaign.delaySeconds);
+    console.log(
+      `[worker] Sender ${campaign.senderEmail} hit ${campaign.hourlyLimit}/h. ` +
+        `Re-delaying ${emailJobId} until ${new Date(retryAt).toISOString()}.`
+    );
+    // Move the job back to the delayed set instead of failing it. Throwing
+    // DelayedError tells BullMQ we moved it ourselves, so it must not
+    // complete/fail the job (and it does not count as a failed attempt).
+    await job.moveToDelayed(retryAt, job.token);
+    throw new DelayedError();
+  }
 
-console.log('Email worker started and listening for jobs...');
+  // Mark as SENDING before the SMTP call. If we crash after SMTP accepts the
+  // message but before we write SENT, BullMQ's stalled-job recovery will run
+  // the job again, so delivery is "at least once", never "lost".
+  await prisma.emailJob.update({
+    where: { id: emailJobId },
+    data: { status: 'SENDING' },
+  });
 
-// Graceful shutdown for Worker process
-async function gracefulShutdown() {
-  console.log('Received shutdown signal for Worker, closing connections...');
+  let info: Awaited<ReturnType<Awaited<ReturnType<typeof getTransporter>>['sendMail']>>;
   try {
-    await emailWorker.close();
-    console.log('BullMQ worker closed.');
+    const transporter = await getTransporter();
+    info = await transporter.sendMail({
+      from: campaign.senderEmail,
+      to: row.recipient,
+      subject: campaign.subject,
+      text: campaign.body,
+    });
+  } catch (err) {
+    const isFinalAttempt = job.attemptsMade + 1 >= (job.opts.attempts ?? 1);
+    console.error(
+      `[worker] Send to ${row.recipient} failed (attempt ${job.attemptsMade + 1}/${job.opts.attempts ?? 1}): ${errorMessage(err)}`
+    );
+    // Final attempt -> FAILED. Otherwise go back to SCHEDULED; BullMQ retries with back-off.
+    await prisma.emailJob.update({
+      where: { id: emailJobId },
+      data: { status: isFinalAttempt ? 'FAILED' : 'SCHEDULED', failedReason: errorMessage(err) },
+    });
+    throw err;
+  }
+
+  // The email is out. Do NOT rethrow from here on, or BullMQ would retry and
+  // send it twice.
+  try {
+    await prisma.emailJob.update({
+      where: { id: emailJobId },
+      data: { status: 'SENT', sentAt: new Date(), failedReason: null },
+    });
+  } catch (err) {
+    console.error(`[worker] Email ${emailJobId} was sent but marking it SENT failed: ${errorMessage(err)}`);
+  }
+
+  const url = previewUrl(info);
+  console.log(`[worker] Sent ${emailJobId} to ${row.recipient} (${info.messageId})${url ? ` preview: ${url}` : ''}`);
+}
+
+export const emailWorker = new Worker<EmailJobData>(config.queueName, processEmail, {
+  connection: { ...config.redis },
+  concurrency: config.workerConcurrency,
+  autorun: false,
+});
+
+emailWorker.on('failed', async (job, err) => {
+  const emailJobId = rowIdOf(job);
+  if (!job || !emailJobId) return;
+  const attempts = job.opts.attempts ?? 1;
+  if (job.attemptsMade < attempts) return; // will be retried
+  console.error(`[worker] Job ${job.id} permanently failed: ${err.message}`);
+  // Covers failures that never reached our catch block (e.g. a DB error).
+  // Never overwrite a row that was actually sent.
+  try {
+    await prisma.emailJob.updateMany({
+      where: { id: emailJobId, status: { notIn: ['SENT', 'FAILED'] } },
+      data: { status: 'FAILED', failedReason: err.message },
+    });
+  } catch (dbErr) {
+    console.error(`[worker] Could not mark ${job.id} FAILED: ${errorMessage(dbErr)}`);
+  }
+});
+
+// A job "stalls" when the worker holding it died (crash, kill, tsx restart).
+// BullMQ re-runs it; after too many stalls it fails the job WITHOUT a
+// 'failed' event. The periodic reconcile below cleans up those rows.
+emailWorker.on('stalled', (jobId) => {
+  console.warn(`[worker] Job ${jobId} stalled (a worker died mid-job); BullMQ will recover it.`);
+});
+
+emailWorker.on('error', (err) => {
+  console.error('[worker] Worker error:', errorMessage(err));
+});
+
+const RECONCILE_EVERY_MS = 5 * 60 * 1000;
+
+async function runReconcile() {
+  const { reEnqueued, markedFailed } = await reconcileQueue();
+  if (reEnqueued > 0) console.log(`[worker] Reconcile: re-enqueued ${reEnqueued} pending/scheduled email(s).`);
+  if (markedFailed > 0) console.log(`[worker] Reconcile: marked ${markedFailed} abandoned SENDING email(s) FAILED.`);
+}
+
+let reconcileTimer: NodeJS.Timeout | undefined;
+
+async function start() {
+  await runReconcile();
+  reconcileTimer = setInterval(() => {
+    runReconcile().catch((err) => console.error('[worker] Reconcile failed:', errorMessage(err)));
+  }, RECONCILE_EVERY_MS);
+  reconcileTimer.unref();
+  emailWorker.run().catch((err) => {
+    console.error('[worker] Worker stopped unexpectedly:', err);
+    process.exit(1);
+  });
+  console.log(`[worker] Listening on "${config.queueName}" with concurrency ${config.workerConcurrency}.`);
+}
+
+let shuttingDown = false;
+async function gracefulShutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[worker] ${signal} received: finishing in-flight jobs...`);
+
+  const forceExit = setTimeout(() => {
+    console.error('[worker] Shutdown timed out, forcing exit.');
+    process.exit(1);
+  }, 30_000);
+  forceExit.unref();
+
+  clearInterval(reconcileTimer);
+  try {
+    await emailWorker.close(); // waits for active jobs to finish
+    await emailQueue.close();
     redis.disconnect();
-    console.log('Redis disconnected.');
-    await prisma.$disconnect();
-    console.log('Prisma disconnected.');
+    await disconnectDatabase();
+    console.log('[worker] Shutdown complete.');
     process.exit(0);
   } catch (err) {
-    console.error('Error during worker shutdown:', err);
+    console.error('[worker] Error during shutdown:', err);
     process.exit(1);
   }
 }
 
-process.on('SIGTERM', gracefulShutdown);
-process.on('SIGINT', gracefulShutdown);
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+
+start().catch((err) => {
+  console.error('[worker] Failed to start:', err);
+  process.exit(1);
+});

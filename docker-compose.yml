@@ -1,23 +1,40 @@
+# Local infrastructure for the email scheduler: PostgreSQL + Redis.
+# Start:  docker compose up -d --wait     Stop:  docker compose down
+# Data lives in named volumes, so it survives restarts (docker compose down -v wipes it).
 services:
   db:
     image: postgres:15-alpine
-    container_name: email_scheduler_db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: user
       POSTGRES_PASSWORD: password
       POSTGRES_DB: email_scheduler
     ports:
-      - "5433:5432"
+      # host 5433 -> container 5432 (5433 avoids clashing with a locally installed Postgres)
+      - "127.0.0.1:5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d email_scheduler"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   redis:
     image: redis:7-alpine
-    container_name: email_scheduler_redis
+    restart: unless-stopped
+    # appendonly: write every change to disk (AOF), so delayed jobs survive a crash/restart.
+    # noeviction: Redis must never silently drop queue keys when memory is full (BullMQ requirement).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
   postgres_data:

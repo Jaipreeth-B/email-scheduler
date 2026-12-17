@@ -63,12 +63,14 @@ model Campaign {
   body          String     @db.Text
   startTime     DateTime
   delaySeconds  Int        @default(0) // Delay between each email
-  hourlyLimit   Int        @default(100) // Max emails per hour per sender
-  senderEmail   String     // The Ethereal email address used to send
+  hourlyLimit   Int        @default(100) // Max emails per hour for this sender
+  senderEmail   String     // "From" address; also the hourly rate-limit key
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
 
   emailJobs     EmailJob[]
+
+  @@index([userId, createdAt])
 }
 
 enum JobStatus {
@@ -90,4 +92,7 @@ model EmailJob {
   failedReason  String?   @db.Text
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
+
+  @@index([campaignId, status])
+  @@index([status, scheduledAt])
 }

@@ -1,27 +1,8 @@
-import NextAuth, { NextAuthOptions } from "next-auth";
-import GoogleProvider from "next-auth/providers/google";
+import NextAuth from "next-auth";
+import { authOptions } from "@/lib/auth";
 
-export const authOptions: NextAuthOptions = {
-  providers: [
-    GoogleProvider({
-      clientId: process.env.GOOGLE_CLIENT_ID || "placeholder-client-id",
-      clientSecret: process.env.GOOGLE_CLIENT_SECRET || "placeholder-client-secret",
-    }),
-  ],
-  pages: {
-    signIn: '/', // Using root page as sign-in
-  },
-  callbacks: {
-    async session({ session, token }) {
-      if (session.user) {
-        // @ts-ignore
-        session.user.id = token.sub;
-      }
-      return session;
-    },
-  },
-};
-
+// Route files may only export HTTP handlers (and route config), so
+// authOptions lives in src/lib/auth.ts.
 const handler = NextAuth(authOptions);
 
 export { handler as GET, handler as POST };
