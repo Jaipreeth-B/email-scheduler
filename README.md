@@ -540,4 +540,4 @@ It stays on standby until Brevo's quota runs out.
 
 - Render's free service **sleeps after 15 minutes** without traffic. Nothing is sent while it sleeps; overdue emails go out when someone opens the dashboard.
 - The first request after a sleep takes about a minute.
-- For on-time sending, run `npm run start:worker` as a paid Render background worker and set `RUN_WORKER_IN_API=false`.
+- For on-time sending, run "npm run start:worker" as a paid Render background worker and set "RUN_WORKER_IN_API=false".
