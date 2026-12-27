@@ -21,6 +21,7 @@ docker-compose.yml   PostgreSQL 15 + Redis 7 for local development
 7. [Project structure](#7-project-structure)
 8. [Troubleshooting](#8-troubleshooting)
 9. [Known limitations](#9-known-limitations)
+10. [Deploying to the cloud](#10-deploying-to-the-cloud)
 
 ---
 
@@ -384,6 +385,8 @@ Configured with **AOF persistence** (`appendonly yes`), so scheduled jobs surviv
 |---|---|---|
 | `DATABASE_URL` | – (required) | Postgres URL. The compose default is `postgresql://user:password@localhost:5433/email_scheduler?schema=public` |
 | `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` | `localhost` / `6379` / – | Redis connection |
+| `REDIS_URL` | – | Hosted Redis in one URL (`rediss://` = TLS). Replaces the three settings above |
+| `DATABASE_POOL_MAX` | `5` | Postgres connections per process |
 | `PORT` | `3001` | API port |
 | `HOST` | `127.0.0.1` with the dev key, else `0.0.0.0` | Interface the API binds to |
 | `INTERNAL_API_KEY` | dev default | Shared secret with the frontend. **Required** when `NODE_ENV=production` |
@@ -392,6 +395,11 @@ Configured with **AOF persistence** (`appendonly yes`), so scheduled jobs surviv
 | `JOB_BACKOFF_MS` | `30000` | Base for exponential retry back-off |
 | `MAX_LEADS_PER_CAMPAIGN` | `10000` | Upper bound on leads in one request |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | – / `587` / – / – | Real SMTP server. Leave empty to auto-create an Ethereal inbox |
+| `EMAIL_PROVIDER` | `smtp` | `smtp` (the settings above) or `brevo` (Brevo's HTTP API, real delivery) |
+| `BREVO_API_KEY` / `BREVO_SENDER_EMAIL` / `BREVO_SENDER_NAME` | – | Required for `brevo` (the name is optional). The sender must be verified in Brevo |
+| `BREVO_DAILY_LIMIT` | `300` | Brevo emails per UTC day before the fallback worker takes over |
+| `WORKER_ROLE` | `primary` | `fallback` = only send while Brevo's quota is used up |
+| `RUN_WORKER_IN_API` | `false` | `true` = run the worker inside the API process |
 
 ### `frontend/.env.local`
 
@@ -402,6 +410,7 @@ Configured with **AOF persistence** (`appendonly yes`), so scheduled jobs surviv
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | From the Google Cloud OAuth client |
 | `BACKEND_URL` | Where the Next.js server reaches Express (default `http://localhost:3001`) |
 | `INTERNAL_API_KEY` | Must equal the backend's value |
+| `ALLOWED_EMAILS` | Comma-separated Google addresses that may sign in. Empty = anyone |
 
 ---
 
@@ -426,16 +435,18 @@ backend/
   prisma/schema.prisma           data model (User, Campaign, EmailJob, JobStatus)
   prisma/migrations/             versioned SQL migrations
   prisma.config.ts               Prisma CLI config (schema path, DATABASE_URL)
+  clean_db.ts                    `npm run clean`: deletes ALL campaigns and queued jobs
   src/index.ts                   Express app, error handler, graceful shutdown
   src/config.ts                  env parsing and validation
   src/prismaClient.ts            Prisma client on a pg pool (driver adapter)
-  src/mailer.ts                  SMTP / Ethereal transport
+  src/mailer.ts                  sending: Brevo API or SMTP / Ethereal
   src/middleware/auth.ts         shared-secret + user identity check
   src/routes/campaign.ts         create/list campaigns (zod, transaction, addBulk)
   src/routes/emails.ts           scheduled / sent lists
   src/queue/emailQueue.ts        BullMQ queue + enqueue helpers
   src/queue/emailWorker.ts       the worker process
   src/queue/rateLimiter.ts       atomic Redis Lua hourly limiter
+  src/queue/brevoQuota.ts        Brevo daily quota, primary/fallback handover
   src/queue/reconcile.ts         re-sync Postgres → Redis (worker start + every 5 min)
 frontend/
   src/app/page.tsx               sign-in page
@@ -475,3 +486,58 @@ docker-compose.yml               Postgres + Redis
 - **Plain-text bodies only**, with no templating or per-lead personalisation yet.
 - **Lists are capped** at 200 rows per tab (`?limit=` up to 500). The UI shows "Showing 200 of N", and there's no paging yet.
 - **Docker Desktop must be running** before `docker compose up`. On a fresh install, open it once and finish its setup (WSL 2 / terms).
+
+---
+
+## 10. Deploying to the cloud
+
+| Part | Runs on | Plan |
+|---|---|---|
+| Frontend (Next.js) | Vercel | Free |
+| API + worker in one process | Render web service | Free |
+| Redis | Render Key Value | Free (no persistence; the worker rebuilds the queue from Postgres) |
+| PostgreSQL | Supabase | Free |
+| Email | Brevo API, then Ethereal from your PC | Free, 300 real emails/day |
+
+### How email sending is shared
+
+```
+Brevo quota left  ->  cloud worker sends through Brevo      (real delivery)
+Brevo quota used  ->  worker on your PC sends via Ethereal  (test inbox, NOT delivered)
+PC worker is off  ->  emails wait for the daily reset, then go out through Brevo
+```
+
+A flag in Redis decides whose turn it is, so the two workers never both send. **Emails sent by the fallback show as SENT but never reach the recipient**, unless you put a real SMTP server in `backend/.env.cloud`. To have every email really delivered, don't run the fallback.
+
+### Steps
+
+Do these in order. Pushing to `main` comes last, because it triggers a deploy.
+
+1. **Supabase.** Create a project with the Data API turned **off** (this app doesn't use it, and it would expose the tables). Under **Connect**, copy the **Session pooler** string (port 5432) and add `?uselibpqcompat=true&sslmode=require` to the end.
+2. **Brevo.** Verify a sender under **Senders**, create an **API key** (not an SMTP key), and turn off IP blocking for API keys under **Security > Authorized IPs**. Gmail and other free addresses are replaced with a `brevosend.com` address; use your own domain to avoid that.
+3. **Render Key Value.** Free plan, same region as the web service, maxmemory policy **noeviction**. Copy the **Internal** URL.
+4. **Render web service.** Root directory `backend`.
+   - Build command: `npm ci --include=dev && npm run build && npm run db:deploy`
+   - Start command: `npm start`
+   - Health check path: `/health`
+   - Environment: `NODE_ENV=production`, `DATABASE_URL`, `REDIS_URL` (internal), `INTERNAL_API_KEY` (new random value), `RUN_WORKER_IN_API=true`, `EMAIL_PROVIDER=brevo`, `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`
+5. **Vercel.** Root directory `frontend`. Environment: `NEXTAUTH_URL` (your Vercel address), `NEXTAUTH_SECRET` (new random value), `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `BACKEND_URL` (the Render address), `INTERNAL_API_KEY` (same as Render), `ALLOWED_EMAILS`.
+6. **Google Cloud Console.** Add `https://<your-app>.vercel.app/api/auth/callback/google` as a second redirect URI.
+7. **Push to `main`.** Render creates the tables and starts the API; Vercel builds the site.
+
+### Running the fallback worker on your PC
+
+Copy `backend/.env.cloud.example` to `backend/.env.cloud`. Fill in the Supabase URL and the **External** Key Value URL, and add your IP address to the Key Value access list. Then:
+
+```bash
+cd backend
+npm run worker:fallback
+```
+
+It stays on standby until Brevo's quota runs out.
+
+### Limits of the free setup
+
+- Render's free service **sleeps after 15 minutes** without traffic. Nothing is sent while it sleeps; overdue emails go out when someone opens the dashboard.
+- The first request after a sleep takes about a minute.
+- For on-time sending, run `npm run start:worker` as a paid Render background worker and set `RUN_WORKER_IN_API=false`.

@@ -12,6 +12,11 @@ if (!googleClientId || !googleClientSecret) {
   );
 }
 
+const allowedEmails = (process.env.ALLOWED_EMAILS ?? "")
+  .split(",")
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
+
 export const authOptions: NextAuthOptions = {
   secret: process.env.NEXTAUTH_SECRET,
   session: { strategy: "jwt" },
@@ -23,8 +28,13 @@ export const authOptions: NextAuthOptions = {
   ],
   pages: {
     signIn: "/", // the landing page is the sign-in page
+    error: "/", // e.g. /?error=AccessDenied, shown by the landing page
   },
   callbacks: {
+    signIn({ user }) {
+      // Empty list = open to everyone (fine locally, risky on the public web).
+      return allowedEmails.length === 0 || allowedEmails.includes(user.email?.toLowerCase() ?? "");
+    },
     async session({ session, token }) {
       if (session.user && token.sub) {
         // token.sub is the stable Google account id; it becomes our User.id.

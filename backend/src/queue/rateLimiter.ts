@@ -52,6 +52,17 @@ export async function tryAcquireSendSlot(
   return allowed === 1;
 }
 
+/** Give back a slot that was taken but not used. */
+export async function releaseSendSlot(redis: Redis, senderEmail: string): Promise<void> {
+  // Only if the counter still exists: at the turn of the hour, DECR would create
+  // a new key at -1 that never expires.
+  await redis.eval(
+    "if redis.call('EXISTS', KEYS[1]) == 1 then redis.call('DECR', KEYS[1]) end return 0",
+    1,
+    rateLimitKey(senderEmail)
+  );
+}
+
 /**
  * When a sender has used up its hourly limit, decide WHEN (epoch ms) a
  * throttled email should be tried again.

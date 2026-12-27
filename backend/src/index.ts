@@ -51,6 +51,21 @@ const server = app.listen(config.port, host, () => {
   }
 });
 
+// Free hosting has no background workers, so the worker can share this process.
+// Imported only when needed: loading the file opens its Redis connections.
+let stopWorker: (() => Promise<void>) | undefined;
+if (config.runWorkerInApi) {
+  import('./queue/emailWorker')
+    .then(async (worker) => {
+      stopWorker = worker.stopWorker;
+      await worker.startWorker();
+    })
+    .catch((err) => {
+      console.error('[api] The worker failed to start:', err);
+      process.exit(1); // let the host restart us instead of running without a worker
+    });
+}
+
 // Delayed jobs live in Redis, not in this process, so restarting the API never
 // loses scheduled emails. The worker re-syncs Redis with Postgres on start.
 
@@ -63,11 +78,12 @@ async function gracefulShutdown(signal: string) {
   const forceExit = setTimeout(() => {
     console.error('[api] Could not close connections in time, forcing exit.');
     process.exit(1);
-  }, 10_000);
+  }, 25_000);
   forceExit.unref();
 
   try {
     await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    await stopWorker?.();
     await emailQueue.close();
     await disconnectDatabase();
     console.log('[api] Shutdown complete.');

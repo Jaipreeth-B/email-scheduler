@@ -1,8 +1,57 @@
 import nodemailer, { type Transporter } from 'nodemailer';
 import { config } from './config';
 
+export interface OutgoingEmail {
+  /** The signed-in user who created the campaign. */
+  senderEmail: string;
+  to: string;
+  subject: string;
+  text: string;
+}
+
+export interface SendResult {
+  messageId: string;
+  previewUrl: string | null;
+}
+
+/** Brevo has no sending credits left. Not a problem with this particular email. */
+export class BrevoQuotaError extends Error {}
+
+/** Send one email with the configured provider (EMAIL_PROVIDER). */
+export function sendEmail(email: OutgoingEmail): Promise<SendResult> {
+  return config.emailProvider === 'brevo' ? sendWithBrevo(email) : sendWithSmtp(email);
+}
+
 /**
- * One SMTP transport per worker process.
+ * Brevo's HTTP API (port 443). Used in the cloud because Render's free
+ * services block the SMTP ports. These emails reach REAL inboxes.
+ */
+async function sendWithBrevo(email: OutgoingEmail): Promise<SendResult> {
+  const res = await fetch(config.brevo.apiUrl, {
+    method: 'POST',
+    headers: { 'api-key': config.brevo.apiKey, 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      // Brevo only sends from an address verified in the Brevo account, so the
+      // campaign's owner goes into reply-to instead.
+      sender: { name: config.brevo.senderName, email: config.brevo.senderEmail },
+      replyTo: { email: email.senderEmail },
+      to: [{ email: email.to }],
+      subject: email.subject,
+      textContent: email.text,
+    }),
+    signal: AbortSignal.timeout(20_000),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as { messageId?: string; code?: string; message?: string };
+  if (res.ok) return { messageId: data.messageId ?? 'unknown', previewUrl: null };
+
+  const reason = `Brevo ${res.status}: ${data.message ?? data.code ?? res.statusText}`;
+  if (res.status === 402 || data.code === 'not_enough_credits') throw new BrevoQuotaError(reason);
+  throw new Error(reason);
+}
+
+/**
+ * SMTP, one transport per worker process.
  *
  * - If SMTP_HOST/SMTP_USER/SMTP_PASS are set, that server is used (e.g. a
  *   real provider, or a fixed Ethereal account so preview links stay stable).
@@ -32,7 +81,7 @@ async function createTransporter(): Promise<Transporter> {
   });
 }
 
-export function getTransporter(): Promise<Transporter> {
+function getTransporter(): Promise<Transporter> {
   // Cache the promise (not the result) so concurrent jobs at startup share one
   // account instead of each creating their own.
   if (!transporterPromise) {
@@ -44,6 +93,13 @@ export function getTransporter(): Promise<Transporter> {
   return transporterPromise;
 }
 
-export function previewUrl(info: unknown): string | false {
-  return nodemailer.getTestMessageUrl(info as Parameters<typeof nodemailer.getTestMessageUrl>[0]);
+async function sendWithSmtp(email: OutgoingEmail): Promise<SendResult> {
+  const transporter = await getTransporter();
+  const info = await transporter.sendMail({
+    from: email.senderEmail,
+    to: email.to,
+    subject: email.subject,
+    text: email.text,
+  });
+  return { messageId: info.messageId, previewUrl: nodemailer.getTestMessageUrl(info) || null };
 }

@@ -16,7 +16,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Outbox Labs: Email Scheduler",
+  title: "Email Scheduler : Demo",
   description: "Schedule bulk email campaigns with delays and hourly rate limits.",
 };
 

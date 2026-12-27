@@ -18,6 +18,9 @@ const INTERNAL_API_KEY =
   process.env.INTERNAL_API_KEY || (process.env.NODE_ENV === "production" ? "" : DEV_INTERNAL_API_KEY);
 const ALLOWED_PREFIXES = ["campaigns", "emails"];
 
+// Wait for a sleeping free Render service to wake up (Vercel stops the function after this).
+export const maxDuration = 60;
+
 type Ctx = { params: Promise<{ path: string[] }> };
 
 async function proxy(req: NextRequest, ctx: Ctx): Promise<NextResponse> {

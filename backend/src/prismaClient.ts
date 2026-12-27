@@ -11,7 +11,7 @@ if (!config.databaseUrl) {
 
 // Prisma 7 talks to Postgres through a "driver adapter": we own the `pg`
 // connection pool and hand it to Prisma.
-export const pool = new Pool({ connectionString: config.databaseUrl });
+export const pool = new Pool({ connectionString: config.databaseUrl, max: config.databasePoolMax });
 const adapter = new PrismaPg(pool);
 const prisma = new PrismaClient({ adapter });
 

@@ -37,7 +37,7 @@ export default function DashboardLayout({
     <div className="min-h-screen flex flex-col">
       <header className="bg-white border-b border-gray-200 sticky top-0 z-10">
         <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="font-semibold text-lg text-gray-900">Outbox Labs</div>
+          <div className="font-semibold text-lg text-gray-900">Email Scheduler : Demo</div>
           
           <div className="flex items-center gap-4">
             <div className="flex items-center gap-3">
