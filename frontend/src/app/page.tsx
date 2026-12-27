@@ -1,12 +1,24 @@
 "use client";
 
 import { signIn, useSession } from "next-auth/react";
-import { useEffect } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Mail } from "lucide-react";
 
+function SignInError() {
+  const error = useSearchParams().get("error");
+  if (!error) return null;
+  return (
+    <p role="alert" className="w-full text-sm text-center text-red-700 bg-red-50 rounded-lg px-4 py-3">
+      {error === "AccessDenied"
+        ? "This Google account isn't allowed to use this app."
+        : "Sign-in didn't work. Please try again."}
+    </p>
+  );
+}
+
 export default function Home() {
-  const { data: session, status } = useSession();
+  const { status } = useSession();
   const router = useRouter();
 
   useEffect(() => {
@@ -22,10 +34,14 @@ export default function Home() {
           <Mail size={32} strokeWidth={1.5} />
         </div>
         <div className="text-center">
-          <h1 className="text-2xl font-semibold text-gray-900">Outbox Labs</h1>
+          <h1 className="text-2xl font-semibold text-gray-900">Email Scheduler : Demo</h1>
           <p className="text-sm text-gray-500 mt-2">Sign in to schedule and manage your email campaigns.</p>
         </div>
         
+        <Suspense>
+          <SignInError />
+        </Suspense>
+
         <button
           onClick={() => signIn("google", { callbackUrl: "/dashboard" })}
           className="w-full flex items-center justify-center gap-3 bg-white border border-gray-300 text-gray-700 font-medium py-3 px-4 rounded-xl hover:bg-gray-50 active:bg-gray-100 active:scale-[0.99] transition-all duration-150 focus-visible:ring-4 focus-visible:ring-blue-100 outline-none cursor-pointer shadow-sm"

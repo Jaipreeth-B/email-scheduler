@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { defineConfig, env } from "prisma/config";
+import { defineConfig } from "prisma/config";
 
 export default defineConfig({
   schema: "prisma/schema.prisma",
@@ -9,6 +9,9 @@ export default defineConfig({
   },
 
   datasource: {
-    url: env("DATABASE_URL"),
+    // process.env (not env()) so `prisma generate` / `prisma validate` also
+    // work without a DATABASE_URL, e.g. in `npm install`'s postinstall hook.
+    // Migrate commands still need it and will say so if it's missing.
+    url: process.env.DATABASE_URL,
   },
 });
